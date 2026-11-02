@@ -1297,6 +1297,19 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         m
       };
     }
+    // Monat verschieben (n darf negativ sein) und Abstand zweier Monate in Monaten
+    function addMonthsKey(k, n) {
+      const {
+        y,
+        m
+      } = parseMonthKey(k);
+      return monthKeyOf(new Date(y, m - 1 + n, 1));
+    }
+    function monthDiff(aKey, bKey) {
+      const a = parseMonthKey(aKey),
+        b = parseMonthKey(bKey);
+      return (b.y - a.y) * 12 + (b.m - a.m);
+    }
     function monthName(k) {
       const {
         y,
@@ -1747,20 +1760,37 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         type: expense.type || "giro"
       };
     }
-    function normalizeGoal(goal, idx) {
+    function normalizeGoal(goal, idx, bookedAll) {
       var _goal$prioritaet;
+      const thisMonth = monthKeyOf(new Date());
       if (!goal || typeof goal !== "object") return {
         id: Date.now() + idx,
         name: "Neues Sparziel",
         zielbetrag: 0,
         zeitraum: 1,
+        zielMonat: thisMonth,
+        startMonat: thisMonth,
         prioritaet: idx + 1
       };
-      return {
+      const out = {
         ...goal,
         prioritaet: (_goal$prioritaet = goal.prioritaet) !== null && _goal$prioritaet !== void 0 ? _goal$prioritaet : idx + 1,
         gespart: Number(goal.gespart) || 0
       };
+      // Migration: Frühere Versionen kannten nur eine "Restlaufzeit in Monaten" (zeitraum), die beim
+      // Buchen verringert wurde. Daraus wird einmalig ein FESTER Zielmonat – er wandert danach nicht mehr mit.
+      if (!/^\d{4}-\d{2}$/.test(String(out.zielMonat || ""))) {
+        const monthBookings = bookedAll && bookedAll[thisMonth] || {};
+        const bk = monthBookings[String(out.id)];
+        const rest = Math.max(Math.round(Number(out.zeitraum)) || 1, 1);
+        // Wurde in diesem Monat schon gebucht, ist zeitraum bereits um 1 verringert → wieder dazurechnen
+        out.zielMonat = addMonthsKey(thisMonth, rest - 1 + (bk ? 1 : 0));
+        if (bk && !out.basis) out.basis = {
+          monat: thisMonth,
+          gespart: Math.max(out.gespart - (Number(bk.amount) || 0), 0)
+        };
+      }
+      return out;
     }
     function FinanzplanApp() {
       var _initial$income, _initial$weitereEinko, _initial$expenses, _initial$notgroschenS, _initial$zielPuffer, _initial$aktuellerSta, _initial$horizonJahre, _initial$rateKons, _initial$rateMod, _initial$rateWachs, _initial$stockCharts, _initial$allokation, _initial$goals, _initial$notes, _initial$todos, _initial$einkaufStart;
@@ -1869,7 +1899,7 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         zielbetrag: 0,
         zeitraum: 1,
         prioritaet: 4
-      }]).map(normalizeGoal));
+      }]).map((g, i) => normalizeGoal(g, i, initial.booked)));
       const [sortKey, setSortKey] = useState(null);
       const [sortDir, setSortDir] = useState("asc");
       const [notes, setNotes] = useState((_initial$notes = initial.notes) !== null && _initial$notes !== void 0 ? _initial$notes : "");
@@ -1904,8 +1934,7 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
       });
       // Sparziel-Buchungen pro Monat: { "2026-09": { "<zielId>": { amount, zeitraumVorher } } }
       const [booked, setBooked] = useState(initial.booked && typeof initial.booked === "object" && !Array.isArray(initial.booked) ? initial.booked : {});
-      const isBooked = id => Boolean((booked[nowKey] || {})[String(id)]);
-      const fixedExpenses = expenses.filter(e => e.type === "giro_fix");
+            const fixedExpenses = expenses.filter(e => e.type === "giro_fix");
       const openFixed = fixedExpenses.filter(e => !isPaid(e.id)).reduce((sum, e) => sum + Number(e.amount || 0), 0);
       const [importOpen, setImportOpen] = useState(false);
       const [importText, setImportText] = useState("");
@@ -2010,7 +2039,9 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
           id: 1,
           name: "iPad + Zubehör (Studium)",
           zielbetrag: 525,
-          zeitraum: 2
+          zeitraum: 2,
+          zielMonat: addMonthsKey(monthKeyOf(new Date()), 1),
+          startMonat: monthKeyOf(new Date())
         }]);
         setNotes("");
         setTodos([]);
@@ -2044,13 +2075,24 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
       const weitereEinkommenGesamt = weitereEinkommen.reduce((s, w) => s + Number(w.amount || 0), 0);
       const gesamtEinkommen = income + weitereEinkommenGesamt;
       const freiVerfuegbar = gesamtEinkommen - totalExpenses;
+      // Sparziele: Der Zielmonat ist FEST. Die Restlaufzeit ergibt sich aus dem Kalender (inkl. laufendem Monat),
+      // nicht aus einer Zahl, die nach jeder Eingabe wieder bei "voller Laufzeit" beginnt.
+      // Die Rate des laufenden Monats wird vom Stand zu Monatsbeginn berechnet (g.basis), damit sich der
+      // Monatsbeitrag nicht verkleinert, sobald man die Einzahlung dieses Monats einträgt.
       const goalsCalc = goals.map(g => {
         const gespart = Number(g.gespart) || 0;
+        const ziel = Number(g.zielbetrag || 0);
+        const zielMonat = /^\d{4}-\d{2}$/.test(String(g.zielMonat || "")) ? g.zielMonat : addMonthsKey(nowKey, Math.max(Math.round(Number(g.zeitraum)) || 1, 1) - 1);
+        const restMonate = Math.max(monthDiff(nowKey, zielMonat) + 1, 1);
+        const basisGespart = g.basis && g.basis.monat === nowKey ? Number(g.basis.gespart) || 0 : gespart;
+        const offen = Math.max(ziel - gespart, 0);
         return {
           ...g,
           gespart,
-          offen: Math.max(Number(g.zielbetrag || 0) - gespart, 0),
-          sparrate: g.zeitraum > 0 ? Math.max(Number(g.zielbetrag || 0) - gespart, 0) / g.zeitraum : 0
+          zielMonat,
+          zeitraum: restMonate,
+          offen,
+          sparrate: Math.min(Math.max(ziel - basisGespart, 0) / restMonate, offen)
         };
       });
       const sparzieleGesamt = goalsCalc.reduce((s, g) => s + g.sparrate, 0);
@@ -2147,62 +2189,44 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         pct: 0
       }]);
       const removeAlloc = id => setAllokation(allokation.filter(a => a.id !== id));
-      const bookGoals = ids => {
-        const monthBooked = {
-          ...(booked[nowKey] || {})
-        };
-        const updates = {};
-        goalsPriorisiert.forEach(g => {
-          if (!ids.includes(g.id) || monthBooked[String(g.id)] || g.zugeteilt <= 0.005 || g.offen <= 0.005) return;
-          const amount = Math.round(g.zugeteilt * 100) / 100;
-          monthBooked[String(g.id)] = {
-            amount,
-            zeitraumVorher: g.zeitraum
-          };
-          updates[g.id] = {
-            gespart: (Number(g.gespart) || 0) + amount,
-            zeitraum: Math.max((Number(g.zeitraum) || 1) - 1, 1)
-          };
-        });
-        if (!Object.keys(updates).length) return;
-        setGoals(prev => prev.map(g => updates[g.id] ? {
-          ...g,
-          ...updates[g.id]
-        } : g));
-        setBooked(prev => ({
-          ...prev,
-          [nowKey]: monthBooked
-        }));
-      };
-      const undoBook = id => {
-        const entry = (booked[nowKey] || {})[String(id)];
-        if (!entry) return;
-        setGoals(prev => prev.map(g => g.id === id ? {
-          ...g,
-          gespart: Math.max((Number(g.gespart) || 0) - entry.amount, 0),
-          zeitraum: entry.zeitraumVorher
-        } : g));
-        setBooked(prev => {
-          const m = {
-            ...(prev[nowKey] || {})
-          };
-          delete m[String(id)];
-          return {
-            ...prev,
-            [nowKey]: m
-          };
-        });
-      };
-      const updateGoal = (id, field, value) => setGoals(goals.map(g => g.id === id ? {
+      // Hält den Stand zu Monatsbeginn fest, bevor sich "Bereits gespart" im laufenden Monat ändert.
+      // force=false: Ziele, die erst in diesem Monat angelegt wurden, rechnen live (dort wird gerade erst der Startwert eingetragen).
+      const withBasis = (g, force) => g.basis && g.basis.monat === nowKey || !force && g.startMonat === nowKey ? g : {
         ...g,
-        [field]: value
-      } : g));
+        basis: {
+          monat: nowKey,
+          gespart: Number(g.gespart) || 0
+        }
+      };
+      const updateGoal = (id, field, value) => setGoals(prev => prev.map(g => {
+        if (g.id !== id) return g;
+        if (field === "zeitraum") {
+          // Eingabe = Restlaufzeit ab diesem Monat → ergibt einen neuen, festen Zielmonat
+          const n = Math.round(Number(value));
+          if (value === "" || !Number.isFinite(n) || n < 1) return g;
+          return {
+            ...g,
+            zeitraum: n,
+            zielMonat: addMonthsKey(nowKey, n - 1)
+          };
+        }
+        if (field === "gespart") return {
+          ...withBasis(g, false),
+          gespart: value
+        };
+        return {
+          ...g,
+          [field]: value
+        };
+      }));
       const addGoal = () => setGoals([...goals, {
         id: Date.now(),
         name: "Neues Sparziel",
         zielbetrag: 0,
         gespart: 0,
         zeitraum: 1,
+        zielMonat: nowKey,
+        startMonat: nowKey,
         prioritaet: goals.length + 1
       }]);
       const moveGoalPriority = (id, dir) => {
@@ -3113,7 +3137,7 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         className: "space-y-6"
       }, /*#__PURE__*/React.createElement(Card, {
         title: "Zus\xE4tzliche Sparziele",
-        subtitle: "Beliebig viele Ziele anlegen. Trage bei \u201EBereits gespart\u201C ein, wie viel du schon hast \u2013 die Sparrate rechnet nur den Rest ein. Erreicht? Einfach l\xF6schen. Priorit\xE4t 1 = wird bei knappem Budget zuerst bedient."
+        subtitle: "Beliebig viele Ziele anlegen. Trage bei \u201EBereits gespart\u201C ein, wie viel du schon hast. Der Zielmonat bleibt fest \u2013 die Rate des laufenden Monats \xE4ndert sich durch neue Einzahlungen nicht, ab dem n\xE4chsten Monat wird der Rest auf die verbleibenden Monate verteilt. Erreicht? Einfach l\xF6schen. Priorit\xE4t 1 = wird bei knappem Budget zuerst bedient."
       }, /*#__PURE__*/React.createElement("div", {
         className: "overflow-x-auto"
       }, /*#__PURE__*/React.createElement("div", {
@@ -3209,11 +3233,14 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         }
       })), /*#__PURE__*/React.createElement("div", {
         className: "mt-0.5 text-right text-[10px] ".concat(g.offen <= 0.005 ? "text-emerald-400" : "text-stone-500")
-      }, g.offen <= 0.005 ? "Ziel erreicht" : "noch ".concat(fmtEUR2(g.offen))))), /*#__PURE__*/React.createElement(NumberField, {
+      }, g.offen <= 0.005 ? "Ziel erreicht" : "noch ".concat(fmtEUR2(g.offen))))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(NumberField, {
         value: g.zeitraum,
         onChange: v => updateGoal(g.id, "zeitraum", v),
         width: "w-full"
       }), /*#__PURE__*/React.createElement("div", {
+        className: "mt-1 text-right text-[10px] text-stone-500",
+        title: "Fester Zielmonat – die Restlaufzeit sinkt automatisch mit jedem Monat"
+      }, "bis ", monthLabel(g.zielMonat))), /*#__PURE__*/React.createElement("div", {
         className: "flex flex-col items-end"
       }, /*#__PURE__*/React.createElement("span", {
         className: "font-mono text-sm text-stone-100"
@@ -3245,14 +3272,7 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
       }), " Sparziel hinzuf\xFCgen")))), /*#__PURE__*/React.createElement(Card, {
         title: "Finanzierungsreihenfolge diesen Monat",
         subtitle: "Verf\xFCgbar f\xFCr Sparziele nach Notgroschen-Rate: ".concat(fmtEUR2(sparzielePool), ". Ziele mit niedrigerer Priorit\xE4t werden zuerst voll bedient.")
-      }, goalsPriorisiert.some(g => !isBooked(g.id) && g.zugeteilt > 0.005 && g.offen > 0.005) && /*#__PURE__*/React.createElement("div", {
-        className: "mb-3 flex flex-wrap items-center justify-between gap-3 rounded-md border border-stone-700/60 bg-stone-900/50 px-3 py-2 text-xs"
-      }, /*#__PURE__*/React.createElement("span", {
-        className: "min-w-[200px] flex-1 text-stone-400"
-      }, "\xDCberweisung erledigt? Bucht den zugeteilten Betrag auf \u201EBereits gespart\u201C und verringert den Zeitraum um 1 Monat. Am besten einmal am Monatsende."), /*#__PURE__*/React.createElement("button", {
-        onClick: () => bookGoals(goalsPriorisiert.map(g => g.id)),
-        className: "shrink-0 rounded-md bg-amber-500 px-3 py-1.5 font-medium text-stone-900 hover:bg-amber-400"
-      }, "Alle als eingezahlt buchen")), /*#__PURE__*/React.createElement("div", {
+      }, /*#__PURE__*/React.createElement("div", {
         className: "divide-y divide-stone-800"
       }, goalsPriorisiert.map(g => /*#__PURE__*/React.createElement("div", {
         key: g.id,
@@ -3277,15 +3297,7 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
         className: "ml-1 rounded-full bg-amber-900/40 px-2 py-0.5 text-xs text-amber-400"
       }, "teilweise") : /*#__PURE__*/React.createElement("span", {
         className: "ml-1 rounded-full bg-stone-800 px-2 py-0.5 text-xs text-stone-500"
-      }, "0 \u20AC diesen Monat"), isBooked(g.id) ? /*#__PURE__*/React.createElement("span", {
-        className: "ml-1 flex items-center gap-1.5 text-xs text-emerald-400"
-      }, "\u2713 ", fmtEUR2(booked[nowKey][String(g.id)].amount), " gebucht", /*#__PURE__*/React.createElement("button", {
-        onClick: () => undoBook(g.id),
-        className: "text-stone-500 underline hover:text-stone-300"
-      }, "r\xFCckg\xE4ngig")) : g.zugeteilt > 0.005 && g.offen > 0.005 && /*#__PURE__*/React.createElement("button", {
-        onClick: () => bookGoals([g.id]),
-        className: "ml-1 rounded-md border border-stone-700 px-2 py-0.5 text-xs text-amber-400 hover:bg-stone-800"
-      }, "Eingezahlt")))), goalsPriorisiert.length === 0 && /*#__PURE__*/React.createElement("p", {
+      }, "0 \u20AC diesen Monat")))), goalsPriorisiert.length === 0 && /*#__PURE__*/React.createElement("p", {
         className: "py-2 text-sm text-stone-500"
       }, "Noch keine Sparziele angelegt.")))), activeTab === "notizen" && /*#__PURE__*/React.createElement("div", {
         className: "grid gap-6 lg:grid-cols-2"
